@@ -10,22 +10,17 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.1.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.2.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
 # ------------------------------------------------------------------------------
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "MY_SECRET_KEY_2026_ADMIN")
 
-# A〜C: MT5 実約定・実損益専用チャンネル
-DISCORD_WEBHOOK_A = os.getenv("DISCORD_WEBHOOK_A_URL", "")  # MT5 決済完了通知用 (即時)
-DISCORD_WEBHOOK_B = os.getenv("DISCORD_WEBHOOK_B_URL", "")  # MT5 トレード完了 成績カード用 (実損益)
-DISCORD_WEBHOOK_C = os.getenv("DISCORD_WEBHOOK_C_URL", "")  # MT5 新規エントリー実約定用 (即時)
-
-# D: TradingView シグナル速報専用 (1チャンネル集約)
+# D: TradingView シグナル速報専用 (Renderから送信、失敗時はMacへフォールバック)
 DISCORD_WEBHOOK_D = os.getenv("DISCORD_WEBHOOK_D_URL", "")  # TV シグナル速報用
 
-# E: 運営監視用 (MT5 SKIP / ERROR・システム異常、未設定なら送信しない)
+# E: 運営監視用 (パース失敗・認証拒否等、失敗時はMacへフォールバック)
 DISCORD_WEBHOOK_E = os.getenv("DISCORD_WEBHOOK_E_URL", "")  # 運営監視用 (任意)
 
 # 運営MT5への自動売買転送先
@@ -61,18 +56,6 @@ def convert_symbol_for_mt5(symbol: str) -> str:
     return raw_sym
 
 
-def calc_point_value(symbol: str) -> float:
-    """銘柄ごとのPips計算用ポイント値"""
-    sym = symbol.upper()
-    if "GOLD" in sym or "XAU" in sym:
-        return 0.1
-    elif "BTC" in sym or "ETH" in sym or "CRYPTO" in sym:
-        return 1.0
-    elif "JPY" in sym:
-        return 0.01
-    return 0.0001
-
-
 def format_price(price: float, symbol: str) -> str:
     """銘柄に応じた価格表示フォーマット"""
     sym = symbol.upper()
@@ -89,10 +72,19 @@ def format_display_symbol(symbol: str) -> str:
     return symbol
 
 
+def get_mac_fallback_url() -> str:
+    """MT5_ENDPOINT_URL (/mt5-webhook) から Mac側の /discord-fallback URL を組み立てる"""
+    if not MT5_ENDPOINT_URL:
+        return ""
+    base = MT5_ENDPOINT_URL.rstrip("/")
+    if base.endswith("/mt5-webhook"):
+        base = base[: -len("/mt5-webhook")]
+    return f"{base}/discord-fallback"
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    # 既存のTV用テーブル（互換維持）
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS active_trades (
             trade_id TEXT PRIMARY KEY,
@@ -102,18 +94,6 @@ def init_db():
             entry_time TEXT NOT NULL,
             volume REAL DEFAULT 0.1,
             point_value REAL DEFAULT 0.01
-        )
-    """)
-    # MT5実約定用のエントリー記録テーブル（SERVER_CLOSE時の補完用）
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS mt5_trades (
-            ticket INTEGER PRIMARY KEY,
-            symbol TEXT NOT NULL,
-            action TEXT NOT NULL,
-            lot REAL DEFAULT 0.01,
-            open_price REAL NOT NULL,
-            entry_time TEXT NOT NULL,
-            account TEXT DEFAULT ''
         )
     """)
     conn.commit()
@@ -174,46 +154,68 @@ def align_lines(items: list[tuple[str, str]]) -> str:
     return "\n".join(lines)
 
 
-async def send_discord_webhook(url: str, payload: dict):
-    """Discordへ送信（429レート制限時は待機して最大3回まで自動リトライ）"""
-    if not url:
+async def request_mac_fallback(channel: str, payload: dict, fail_reason: str):
+    """RenderからのDiscord送信が失敗した際、Macローカルブリッジへ代理送信を依頼"""
+    fallback_url = get_mac_fallback_url()
+    if not fallback_url:
+        print(f"[WARN] Mac代理送信URL未設定のためフォールバック不可 (ch={channel})")
         return
-    max_retries = 3
+    body = {
+        "secret": WEBHOOK_SECRET,
+        "channel": channel,
+        "payload": payload,
+        "fail_reason": fail_reason,
+        "failed_at_jst": get_jst_now_str(),
+    }
+    async with httpx.AsyncClient() as client:
+        try:
+            res = await client.post(fallback_url, json=body, timeout=5.0)
+            print(f"[FALLBACK] Mac代理送信依頼完了 (ch={channel}, code={res.status_code})")
+        except Exception as e:
+            print(f"[ERROR] Mac代理送信依頼失敗 (ch={channel}): {e}")
+
+
+async def send_discord_with_fallback(url: str, payload: dict, channel: str):
+    """Discordへ送信（429長時間制限または失敗時はMacローカルブリッジへ代理送信を依頼）"""
+    if not url:
+        await request_mac_fallback(channel, payload, "Render側Webhook URL未設定")
+        return
+
+    max_retries = 2
+    last_error = "不明なエラー"
     async with httpx.AsyncClient() as client:
         for attempt in range(1, max_retries + 1):
             try:
-                res = await client.post(url, json=payload, timeout=10.0)
+                res = await client.post(url, json=payload, timeout=8.0)
                 if res.status_code == 429:
                     retry_after_raw = res.headers.get("Retry-After", "3")
                     try:
                         wait_sec = float(retry_after_raw)
                     except ValueError:
                         wait_sec = 3.0
-                    # 長時間ブロック（例: 60秒超）の場合はログだけ残して終了
-                    if wait_sec > 30.0:
-                        print(f"[ERROR] Discord 429 長時間制限 ({wait_sec}s): {res.text}")
+                    if wait_sec > 15.0:
+                        last_error = f"Discord 429 長時間制限 ({wait_sec:.0f}s)"
+                        print(f"[ERROR] {last_error} -> Macへ代理送信依頼")
+                        await request_mac_fallback(channel, payload, last_error)
                         return
                     wait_sec = max(wait_sec, 1.5)
-                    print(f"[WARN] Discord 429 レート制限 ({attempt}/{max_retries}) -> {wait_sec:.1f}秒後に再試行")
+                    print(f"[WARN] Discord 429 ({attempt}/{max_retries}) -> {wait_sec:.1f}秒待機")
                     await asyncio.sleep(wait_sec)
+                    last_error = f"Discord 429 ({wait_sec:.1f}s)"
                     continue
                 elif res.status_code >= 400:
-                    print(f"[ERROR] Discord応答エラー ({res.status_code}): {res.text}")
-                return
+                    last_error = f"Discord HTTP {res.status_code}"
+                    print(f"[ERROR] {last_error}: {res.text}")
+                    await request_mac_fallback(channel, payload, last_error)
+                    return
+                return  # 成功
             except Exception as e:
+                last_error = f"通信例外: {type(e).__name__}"
                 print(f"[ERROR] Discord送信失敗 ({attempt}/{max_retries}): {e}")
                 if attempt < max_retries:
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(1.5)
 
-
-async def send_discord_sequence(tasks: list[tuple[str, dict]]):
-    """複数チャンネルへの送信を少し間隔を空けて順番に実行（瞬間集中による429回避）"""
-    for idx, (url, payload) in enumerate(tasks):
-        if not url:
-            continue
-        if idx > 0:
-            await asyncio.sleep(0.8)
-        await send_discord_webhook(url, payload)
+    await request_mac_fallback(channel, payload, last_error)
 
 
 async def forward_to_mt5(payload_dict: dict):
@@ -279,8 +281,8 @@ def parse_raw_text_payload(body_text: str) -> Optional[dict]:
 
 # ==============================================================================
 # 1. TradingView Webhook 受信エンドポイント
-#    - 運営MT5への転送 (MT5_ENDPOINT_URL)
-#    - チャンネルD (DISCORD_WEBHOOK_D_URL) へシグナル速報を1本化送信
+#    - 運営MT5への転送 (MT5_ENDPOINT_URL) ※TV受信時刻を付与
+#    - チャンネルD (DISCORD_WEBHOOK_D_URL) へシグナル速報送信（失敗時はMac代理送信）
 # ==============================================================================
 @app.post("/webhook")
 async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
@@ -289,7 +291,6 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
 
     payload_dict = None
 
-    # 1. JSON形式としてパース試行
     try:
         raw_json = json.loads(body_text)
         if isinstance(raw_json, dict):
@@ -297,13 +298,11 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     except Exception:
         pass
 
-    # 2. テキスト抽出を試行
     if not payload_dict:
         extracted = parse_raw_text_payload(body_text)
         if extracted:
             payload_dict = extracted
 
-    # 3. 解析失敗時 -> 運営監視用 (チャンネルE) へ通知
     if not payload_dict or "action" not in payload_dict or "symbol" not in payload_dict:
         dt_now = get_jst_now_str()
         err_msg = (
@@ -313,10 +312,9 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
             f"・受信内容 : {body_text[:200]}"
         )
         print(f"[ERROR] Webhookパース失敗: {body_text}")
-        if DISCORD_WEBHOOK_E:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_E, {"content": f"```text\n{err_msg}\n```"}
-            )
+        background_tasks.add_task(
+            send_discord_with_fallback, DISCORD_WEBHOOK_E, {"content": f"```text\n{err_msg}\n```"}, "E"
+        )
         return JSONResponse(
             status_code=400,
             content={
@@ -332,7 +330,6 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
             status_code=422, content={"status": "error", "message": f"フィールド検証エラー: {str(e)}"}
         )
 
-    # 4. 認証キー検証 -> 不一致時は運営監視用 (チャンネルE) へ通知
     if WEBHOOK_SECRET and payload.secret != WEBHOOK_SECRET:
         dt_now = get_jst_now_str()
         print(f"[SECURITY] 認証キー不一致で拒否: 届いたキー='{payload.secret}'")
@@ -342,10 +339,9 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
             f"・届いたキー: '{payload.secret}'\n"
             f"・銘柄/方向 : {payload.symbol} / {payload.action}"
         )
-        if DISCORD_WEBHOOK_E:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_E, {"content": f"```text\n{err_msg}\n```"}
-            )
+        background_tasks.add_task(
+            send_discord_with_fallback, DISCORD_WEBHOOK_E, {"content": f"```text\n{err_msg}\n```"}, "E"
+        )
         return JSONResponse(
             status_code=401,
             content={
@@ -361,10 +357,11 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     mt5_symbol = convert_symbol_for_mt5(payload.symbol)
     mt5_payload_dict = payload.model_dump()
     mt5_payload_dict["symbol"] = mt5_symbol
+    mt5_payload_dict["tv_received_jst"] = dt_str
+    mt5_payload_dict["tv_display_symbol"] = format_display_symbol(payload.symbol)
 
     display_symbol = format_display_symbol(payload.symbol)
 
-    # エントリー系・決済系ともに、MT5へ転送し、DiscordはチャンネルDへシグナル速報を送信
     is_entry = action_upper in ["BUY", "SELL", "COUNTER_BUY", "COUNTER_SELL"]
     is_exit = action_upper in ["CLOSE_BUY", "CLOSE_SELL", "CLOSE_ALL"]
 
@@ -391,10 +388,10 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
 
         content_d = f"```text\n{title_label}\n{align_lines(items_d)}\n```"
 
-        if DISCORD_WEBHOOK_D:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_D, {"content": content_d}
-            )
+        # チャンネルDはRenderから送信（失敗時はMac側へ代理送信依頼）
+        background_tasks.add_task(
+            send_discord_with_fallback, DISCORD_WEBHOOK_D, {"content": content_d}, "D"
+        )
         background_tasks.add_task(forward_to_mt5, mt5_payload_dict)
 
         return {
@@ -408,193 +405,17 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
 
 
 # ==============================================================================
-# 2. MT5 EA 通知受信エンドポイント
-#    - ENTRY           -> チャンネルC (DISCORD_WEBHOOK_C_URL) + DB保存
-#    - CLOSE / SERVER_CLOSE -> チャンネルA (即時) & チャンネルB (成績カード)
-#    - SKIP / ERROR    -> チャンネルE (運営監視用、未設定ならログのみ)
+# 2. MT5 EA 通知受信エンドポイント（フェーズ2ではMacローカルブリッジが担当）
 # ==============================================================================
 @app.post("/mt5-notify")
-async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: BackgroundTasks):
-    evt = payload.event_type.upper()
-    # MT5通知では証券会社の実銘柄をそのまま表示
-    sym_disp = payload.symbol
-    ts_str = (payload.timestamp_jst or get_jst_now_str()).replace(" (JST)", "")
-    acc_str = payload.account or "-"
-    rsn_str = payload.reason or "-"
-
-    # --------------------------------------------------------------------------
-    # 1. 新規エントリー実約定 (ENTRY) -> チャンネルC
-    # --------------------------------------------------------------------------
-    if evt == "ENTRY":
-        act_clean = (payload.action or "BUY").upper()
-        icon = "🟢" if act_clean == "BUY" else "🔴"
-
-        # 後続の決済 (特にSERVER_CLOSE) 時にエントリー価格・時刻を復元できるようDB保存
-        if payload.ticket and payload.ticket > 0 and payload.open_price and payload.open_price > 0:
-            try:
-                conn = sqlite3.connect(DB_PATH)
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    INSERT OR REPLACE INTO mt5_trades
-                    (ticket, symbol, action, lot, open_price, entry_time, account)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        payload.ticket,
-                        sym_disp,
-                        act_clean,
-                        payload.lot or 0.0,
-                        payload.open_price,
-                        ts_str,
-                        acc_str,
-                    ),
-                )
-                conn.commit()
-                conn.close()
-            except Exception as e:
-                print(f"[WARN] mt5_trades 保存失敗: {e}")
-
-        open_str = format_price(payload.open_price or 0.0, payload.symbol)
-
-        items_c = [
-            ("銘柄", sym_disp),
-            ("口座", acc_str),
-            ("ロット", f"{payload.lot:.2f}"),
-            ("MT5約定", open_str),
-            ("スプレッド", f"{payload.spread_pips:.1f} pips"),
-            ("チケット", f"#{payload.ticket}"),
-            ("日時", ts_str),
-        ]
-        content_c = f"```text\n{icon}【{act_clean} 実約定】\n{align_lines(items_c)}\n```"
-
-        if DISCORD_WEBHOOK_C:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_C, {"content": content_c}
-            )
-        return {"status": "success", "routed": "channel_C", "event_type": evt}
-
-    # --------------------------------------------------------------------------
-    # 2. 決済完了 / サーバー側決済検知 (CLOSE / SERVER_CLOSE) -> チャンネルA & B
-    # --------------------------------------------------------------------------
-    elif evt in ["CLOSE", "SERVER_CLOSE"]:
-        # DBからエントリー時の情報を検索（SERVER_CLOSEはopen_price=0で届くため補完）
-        db_info = None
-        if payload.ticket and payload.ticket > 0:
-            try:
-                conn = sqlite3.connect(DB_PATH)
-                cursor = conn.cursor()
-                cursor.execute(
-                    "SELECT symbol, action, lot, open_price, entry_time FROM mt5_trades WHERE ticket = ?",
-                    (payload.ticket,),
-                )
-                row = cursor.fetchone()
-                if row:
-                    db_info = {
-                        "symbol": row[0],
-                        "action": row[1],
-                        "lot": row[2],
-                        "open_price": row[3],
-                        "entry_time": row[4],
-                    }
-                    cursor.execute("DELETE FROM mt5_trades WHERE ticket = ?", (payload.ticket,))
-                    conn.commit()
-                conn.close()
-            except Exception as e:
-                print(f"[WARN] mt5_trades 読込失敗: {e}")
-
-        # 方向ラベル決定
-        raw_act = (payload.action or "").upper()
-        if db_info and db_info["action"]:
-            pos_dir = db_info["action"]
-        elif "BUY" in raw_act:
-            pos_dir = "BUY"
-        elif "SELL" in raw_act:
-            pos_dir = "SELL"
-        else:
-            pos_dir = ""
-
-        # エントリー価格・時刻の補完
-        open_p = payload.open_price if (payload.open_price and payload.open_price > 0) else (db_info["open_price"] if db_info else 0.0)
-        entry_t = db_info["entry_time"] if db_info else "-"
-        close_p = payload.close_price or 0.0
-        lot_val = payload.lot if (payload.lot and payload.lot > 0) else (db_info["lot"] if db_info else 0.0)
-
-        profit_val = payload.profit_jpy or 0.0
-        profit_str = f"+{profit_val:,.0f} 円" if profit_val > 0 else f"{profit_val:,.0f} 円"
-
-        open_disp = format_price(open_p, payload.symbol) if open_p > 0 else "-"
-        close_disp = format_price(close_p, payload.symbol) if close_p > 0 else "-"
-
-        dir_suffix = f" {pos_dir}" if pos_dir else ""
-
-        # チャンネルA: 決済即時通知
-        title_a = f"🟠【決済完了{dir_suffix} (MT5)】" if evt == "CLOSE" else f"🟠【サーバー決済検知{dir_suffix} (MT5)】"
-        items_a = [
-            ("銘柄", sym_disp),
-            ("決済価格", close_disp),
-            ("実損益", profit_str),
-            ("ロット", f"{lot_val:.2f}"),
-            ("理由", rsn_str),
-            ("口座", acc_str),
-            ("日時", ts_str),
-        ]
-        content_a = f"```text\n{title_a}\n{align_lines(items_a)}\n```"
-
-        # チャンネルB: トレード完了 成績カード (実損益)
-        trophy = "🏆" if profit_val >= 0 else "⚠️"
-        header_b = f"{trophy}【トレード完了{dir_suffix}】結果: {profit_str}\n----------------------------------"
-        entry_val_b = f"{open_disp}（{entry_t}）" if open_p > 0 and entry_t != "-" else open_disp
-        items_b = [
-            ("銘柄", sym_disp),
-            ("約定価格", entry_val_b),
-            ("決済価格", f"{close_disp}（{ts_str}）"),
-            ("ロット", f"{lot_val:.2f}"),
-            ("決済理由", rsn_str),
-            ("スプレッド", f"{payload.spread_pips:.1f} pips"),
-            ("口座", acc_str),
-        ]
-        content_b = f"```text\n{header_b}\n{align_lines(items_b)}\n----------------------------------\n```"
-
-        send_tasks = []
-        if DISCORD_WEBHOOK_A:
-            send_tasks.append((DISCORD_WEBHOOK_A, {"content": content_a}))
-        if DISCORD_WEBHOOK_B:
-            send_tasks.append((DISCORD_WEBHOOK_B, {"content": content_b}))
-
-        if send_tasks:
-            background_tasks.add_task(send_discord_sequence, send_tasks)
-
-        return {"status": "success", "routed": "channel_A_and_B", "event_type": evt}
-
-    # --------------------------------------------------------------------------
-    # 3. 発注見送り (SKIP) / エラー (ERROR) -> チャンネルE (運営監視用)
-    # --------------------------------------------------------------------------
-    elif evt in ["SKIP", "ERROR"]:
-        icon = "🟡" if evt == "SKIP" else "🚨"
-        title_e = f"{icon}【MT5 {evt}】{sym_disp} ({payload.action or '-'})"
-        items_e = [
-            ("口座", acc_str),
-            ("スプレッド", f"{payload.spread_pips:.1f} pips"),
-            ("理由/詳細", rsn_str),
-            ("チケット", f"#{payload.ticket}" if payload.ticket else "-"),
-            ("日時", ts_str),
-        ]
-        content_e = f"```text\n{title_e}\n{align_lines(items_e)}\n```"
-        print(f"[{evt}] {sym_disp} | {acc_str} | {rsn_str}")
-
-        if DISCORD_WEBHOOK_E:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_E, {"content": content_e}
-            )
-        return {"status": "success", "routed": "channel_E" if DISCORD_WEBHOOK_E else "log_only", "event_type": evt}
-
-    return {"status": "ignored", "message": f"Unknown event_type: {payload.event_type}"}
+async def handle_mt5_notify(payload: Mt5NotifyPayload):
+    print(f"[INFO] /mt5-notify 受信 (Phase2ではMac側へ送信推奨): {payload.event_type} {payload.symbol}")
+    return {"status": "ok", "note": "Phase2: Discord notify is handled by local bridge"}
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.1.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.2.0"}
 
 
 if __name__ == "__main__":
