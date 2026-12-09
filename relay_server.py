@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import asyncio
 import sqlite3
 import datetime
 from typing import Optional, Union
@@ -9,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.0.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.1.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -81,7 +82,7 @@ def format_price(price: float, symbol: str) -> str:
 
 
 def format_display_symbol(symbol: str) -> str:
-    """通知カード用の見やすい銘柄表記"""
+    """TV通知カード用の見やすい銘柄表記"""
     sym_u = (symbol or "").upper()
     if "XAU" in sym_u or "GOLD" in sym_u:
         return "GOLD"
@@ -174,15 +175,45 @@ def align_lines(items: list[tuple[str, str]]) -> str:
 
 
 async def send_discord_webhook(url: str, payload: dict):
+    """Discordへ送信（429レート制限時は待機して最大3回まで自動リトライ）"""
     if not url:
         return
+    max_retries = 3
     async with httpx.AsyncClient() as client:
-        try:
-            res = await client.post(url, json=payload, timeout=10.0)
-            if res.status_code >= 400:
-                print(f"[ERROR] Discord応答エラー ({res.status_code}): {res.text}")
-        except Exception as e:
-            print(f"[ERROR] Discord送信失敗: {e}")
+        for attempt in range(1, max_retries + 1):
+            try:
+                res = await client.post(url, json=payload, timeout=10.0)
+                if res.status_code == 429:
+                    retry_after_raw = res.headers.get("Retry-After", "3")
+                    try:
+                        wait_sec = float(retry_after_raw)
+                    except ValueError:
+                        wait_sec = 3.0
+                    # 長時間ブロック（例: 60秒超）の場合はログだけ残して終了
+                    if wait_sec > 30.0:
+                        print(f"[ERROR] Discord 429 長時間制限 ({wait_sec}s): {res.text}")
+                        return
+                    wait_sec = max(wait_sec, 1.5)
+                    print(f"[WARN] Discord 429 レート制限 ({attempt}/{max_retries}) -> {wait_sec:.1f}秒後に再試行")
+                    await asyncio.sleep(wait_sec)
+                    continue
+                elif res.status_code >= 400:
+                    print(f"[ERROR] Discord応答エラー ({res.status_code}): {res.text}")
+                return
+            except Exception as e:
+                print(f"[ERROR] Discord送信失敗 ({attempt}/{max_retries}): {e}")
+                if attempt < max_retries:
+                    await asyncio.sleep(2.0)
+
+
+async def send_discord_sequence(tasks: list[tuple[str, dict]]):
+    """複数チャンネルへの送信を少し間隔を空けて順番に実行（瞬間集中による429回避）"""
+    for idx, (url, payload) in enumerate(tasks):
+        if not url:
+            continue
+        if idx > 0:
+            await asyncio.sleep(0.8)
+        await send_discord_webhook(url, payload)
 
 
 async def forward_to_mt5(payload_dict: dict):
@@ -385,7 +416,8 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
 @app.post("/mt5-notify")
 async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: BackgroundTasks):
     evt = payload.event_type.upper()
-    sym_disp = format_display_symbol(payload.symbol)
+    # MT5通知では証券会社の実銘柄をそのまま表示
+    sym_disp = payload.symbol
     ts_str = (payload.timestamp_jst or get_jst_now_str()).replace(" (JST)", "")
     acc_str = payload.account or "-"
     rsn_str = payload.reason or "-"
@@ -424,17 +456,12 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: Backgro
                 print(f"[WARN] mt5_trades 保存失敗: {e}")
 
         open_str = format_price(payload.open_price or 0.0, payload.symbol)
-        if payload.tv_price and payload.tv_price > 0:
-            tv_disp = f"{format_price(payload.tv_price, payload.symbol)} (差: {payload.price_diff:+.2f})"
-        else:
-            tv_disp = "-"
 
         items_c = [
-            ("銘柄", f"{sym_disp} ({act_clean})"),
+            ("銘柄", sym_disp),
             ("口座", acc_str),
             ("ロット", f"{payload.lot:.2f}"),
             ("MT5約定", open_str),
-            ("TV基準", tv_disp),
             ("スプレッド", f"{payload.spread_pips:.1f} pips"),
             ("チケット", f"#{payload.ticket}"),
             ("日時", ts_str),
@@ -485,7 +512,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: Backgro
         elif "SELL" in raw_act:
             pos_dir = "SELL"
         else:
-            pos_dir = "決済"
+            pos_dir = ""
 
         # エントリー価格・時刻の補完
         open_p = payload.open_price if (payload.open_price and payload.open_price > 0) else (db_info["open_price"] if db_info else 0.0)
@@ -499,10 +526,12 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: Backgro
         open_disp = format_price(open_p, payload.symbol) if open_p > 0 else "-"
         close_disp = format_price(close_p, payload.symbol) if close_p > 0 else "-"
 
+        dir_suffix = f" {pos_dir}" if pos_dir else ""
+
         # チャンネルA: 決済即時通知
-        title_a = "🟠【決済完了 (MT5)】" if evt == "CLOSE" else "🟠【サーバー決済検知 (MT5)】"
+        title_a = f"🟠【決済完了{dir_suffix} (MT5)】" if evt == "CLOSE" else f"🟠【サーバー決済検知{dir_suffix} (MT5)】"
         items_a = [
-            ("銘柄", f"{sym_disp} ({pos_dir})"),
+            ("銘柄", sym_disp),
             ("決済価格", close_disp),
             ("実損益", profit_str),
             ("ロット", f"{lot_val:.2f}"),
@@ -511,17 +540,13 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: Backgro
             ("日時", ts_str),
         ]
         content_a = f"```text\n{title_a}\n{align_lines(items_a)}\n```"
-        if DISCORD_WEBHOOK_A:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_A, {"content": content_a}
-            )
 
         # チャンネルB: トレード完了 成績カード (実損益)
         trophy = "🏆" if profit_val >= 0 else "⚠️"
-        header_b = f"{trophy}【トレード完了】結果: {profit_str}\n----------------------------------"
+        header_b = f"{trophy}【トレード完了{dir_suffix}】結果: {profit_str}\n----------------------------------"
         entry_val_b = f"{open_disp}（{entry_t}）" if open_p > 0 and entry_t != "-" else open_disp
         items_b = [
-            ("銘柄", f"{sym_disp} ({pos_dir})"),
+            ("銘柄", sym_disp),
             ("約定価格", entry_val_b),
             ("決済価格", f"{close_disp}（{ts_str}）"),
             ("ロット", f"{lot_val:.2f}"),
@@ -530,10 +555,15 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: Backgro
             ("口座", acc_str),
         ]
         content_b = f"```text\n{header_b}\n{align_lines(items_b)}\n----------------------------------\n```"
+
+        send_tasks = []
+        if DISCORD_WEBHOOK_A:
+            send_tasks.append((DISCORD_WEBHOOK_A, {"content": content_a}))
         if DISCORD_WEBHOOK_B:
-            background_tasks.add_task(
-                send_discord_webhook, DISCORD_WEBHOOK_B, {"content": content_b}
-            )
+            send_tasks.append((DISCORD_WEBHOOK_B, {"content": content_b}))
+
+        if send_tasks:
+            background_tasks.add_task(send_discord_sequence, send_tasks)
 
         return {"status": "success", "routed": "channel_A_and_B", "event_type": evt}
 
@@ -562,9 +592,9 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload, background_tasks: Backgro
     return {"status": "ignored", "message": f"Unknown event_type: {payload.event_type}"}
 
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.0.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.1.0"}
 
 
 if __name__ == "__main__":
