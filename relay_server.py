@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.8.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.9.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -29,6 +29,7 @@ DB_PATH = os.getenv("DB_PATH", "trades.db")
 
 # Embedカラー (Discord用 10進数)
 COLOR_SIGNAL_LIGHT_BLUE = 0x38BDF8  # 明るい水色 (D: TradingView速報)
+COLOR_ERROR_SOFT_RED = 0xF87171     # 薄めの赤 (E: 異常通知用)
 
 # ------------------------------------------------------------------------------
 # 銘柄名 (シンボル) 自動変換マップ (TV側銘柄 -> MT5ブローカー銘柄)
@@ -147,14 +148,9 @@ def get_jst_now_str() -> str:
     return now.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def align_lines(items: list[tuple[str, str]]) -> str:
-    """全角・半角文字幅を考慮してコロン(:)の位置を揃え整列"""
-    max_len = max(sum(2 if ord(c) > 127 else 1 for c in label) for label, _ in items)
-    lines = []
-    for label, val in items:
-        w = sum(2 if ord(c) > 127 else 1 for c in label)
-        lines.append(f"・{label}{' ' * (max_len - w)} : {val}")
-    return "\n".join(lines)
+def fmt_brackets(items: list[tuple[str, str]]) -> str:
+    """【項目名】値 の形式で統一整形"""
+    return "\n".join(f"【{label}】{val}" for label, val in items)
 
 
 async def request_mac_fallback(channel: str, payload: dict, fail_reason: str):
@@ -197,7 +193,7 @@ async def send_discord_with_fallback(url: str, payload: dict, channel: str):
                     except ValueError:
                         wait_sec = 3.0
                     if wait_sec > 15.0:
-                        last_error = f"Discord 429 長時間制限 ({wait_sec:.0f}s)"
+                        last_error = f"Discord 429 制限 ({wait_sec:.0f}s)"
                         print(f"[ERROR] {last_error} -> Macへ代理送信依頼")
                         await request_mac_fallback(channel, payload, last_error)
                         return
@@ -308,15 +304,23 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
 
     if not payload_dict or "action" not in payload_dict or "symbol" not in payload_dict:
         dt_now = get_jst_now_str()
-        err_msg = (
-            f"⚠️【緊急通知】TV Webhookパース失敗\n"
-            f"・受信日時 : {dt_now}\n"
-            f"・エラー   : JSON/テキスト解析不能\n"
-            f"・受信内容 : {body_text[:200]}"
-        )
+        items_err = [
+            ("受信日時", dt_now),
+            ("エラー", "JSON/テキスト解析不能"),
+            ("受信内容", body_text[:200]),
+        ]
+        err_payload = {
+            "embeds": [
+                {
+                    "description": f"⚠️【緊急通知】TV Webhookパース失敗\n```text\n{fmt_brackets(items_err)}\n```",
+                    "color": COLOR_ERROR_SOFT_RED,
+                    "footer": {"text": "運営監視"},
+                }
+            ]
+        }
         print(f"[ERROR] Webhookパース失敗: {body_text}")
         background_tasks.add_task(
-            send_discord_with_fallback, DISCORD_WEBHOOK_E, {"content": f"```text\n{err_msg}\n```"}, "E"
+            send_discord_with_fallback, DISCORD_WEBHOOK_E, err_payload, "E"
         )
         return JSONResponse(
             status_code=400,
@@ -336,14 +340,22 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     if WEBHOOK_SECRET and payload.secret != WEBHOOK_SECRET:
         dt_now = get_jst_now_str()
         print(f"[SECURITY] 認証キー不一致で拒否: 届いたキー='{payload.secret}'")
-        err_msg = (
-            f"🚨【セキュリティ拒否】TV 認証キー不一致\n"
-            f"・受信日時 : {dt_now}\n"
-            f"・届いたキー: '{payload.secret}'\n"
-            f"・銘柄/方向 : {payload.symbol} / {payload.action}"
-        )
+        items_sec = [
+            ("受信日時", dt_now),
+            ("届いたキー", f"'{payload.secret}'"),
+            ("銘柄/方向", f"{payload.symbol} / {payload.action}"),
+        ]
+        sec_payload = {
+            "embeds": [
+                {
+                    "description": f"🚨【セキュリティ拒否】TV 認証キー不一致\n```text\n{fmt_brackets(items_sec)}\n```",
+                    "color": COLOR_ERROR_SOFT_RED,
+                    "footer": {"text": "運営監視"},
+                }
+            ]
+        }
         background_tasks.add_task(
-            send_discord_with_fallback, DISCORD_WEBHOOK_E, {"content": f"```text\n{err_msg}\n```"}, "E"
+            send_discord_with_fallback, DISCORD_WEBHOOK_E, sec_payload, "E"
         )
         return JSONResponse(
             status_code=401,
@@ -372,14 +384,14 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
         price_with_dt = f"{format_price(payload.price, display_symbol)}（{dt_str}）"
         if is_entry:
             act_clean = "BUY" if "BUY" in action_upper else "SELL"
-            title_label = f"【TradingView:{act_clean}】"
+            title_label = f"📡【TradingView:{act_clean}】"
             items_d = [
                 ("銘柄", display_symbol),
                 ("価格", price_with_dt),
                 ("条件", mode_str),
             ]
         else:
-            title_label = f"【TradingView:{action_upper}】"
+            title_label = f"📡【TradingView:{action_upper}】"
             items_d = [
                 ("銘柄", display_symbol),
                 ("価格", price_with_dt),
@@ -389,7 +401,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
         discord_payload_d = {
             "embeds": [
                 {
-                    "description": f"```text\n{title_label}\n{align_lines(items_d)}\n```",
+                    "description": f"{title_label}\n```text\n{fmt_brackets(items_d)}\n```",
                     "color": COLOR_SIGNAL_LIGHT_BLUE,
                     "footer": {"text": "配信元: TradingView"},
                 }
@@ -423,7 +435,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.8.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.9.0"}
 
 
 if __name__ == "__main__":
