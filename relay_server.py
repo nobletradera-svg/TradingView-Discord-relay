@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.9.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.10.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -148,9 +148,17 @@ def get_jst_now_str() -> str:
     return now.strftime("%Y-%m-%d %H:%M:%S")
 
 
+SEP = "\u2002" + "-" * 34  # 先頭にエンスペース(\u2002)1文字＋ハイフン34本
+
+
 def fmt_brackets(items: list[tuple[str, str]]) -> str:
     """【項目名】値 の形式で統一整形"""
     return "\n".join(f"【{label}】{val}" for label, val in items)
+
+
+def fmt_card_desc(title: str, items: list[tuple[str, str]]) -> str:
+    """タイトルと項目リストを区切り線で上下に挟んで整形"""
+    return f"{title}\n{SEP}\n{fmt_brackets(items)}\n{SEP}"
 
 
 async def request_mac_fallback(channel: str, payload: dict, fail_reason: str):
@@ -312,7 +320,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
         err_payload = {
             "embeds": [
                 {
-                    "description": f"⚠️【緊急通知】TV Webhookパース失敗\n```text\n{fmt_brackets(items_err)}\n```",
+                    "description": fmt_card_desc("⚠️【緊急通知】TV Webhookパース失敗", items_err),
                     "color": COLOR_ERROR_SOFT_RED,
                     "footer": {"text": "運営監視"},
                 }
@@ -348,7 +356,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
         sec_payload = {
             "embeds": [
                 {
-                    "description": f"🚨【セキュリティ拒否】TV 認証キー不一致\n```text\n{fmt_brackets(items_sec)}\n```",
+                    "description": fmt_card_desc("🚨【セキュリティ拒否】TV 認証キー不一致", items_sec),
                     "color": COLOR_ERROR_SOFT_RED,
                     "footer": {"text": "運営監視"},
                 }
@@ -401,7 +409,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
         discord_payload_d = {
             "embeds": [
                 {
-                    "description": f"{title_label}\n```text\n{fmt_brackets(items_d)}\n```",
+                    "description": fmt_card_desc(title_label, items_d),
                     "color": COLOR_SIGNAL_LIGHT_BLUE,
                     "footer": {"text": "配信元: TradingView"},
                 }
@@ -435,7 +443,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.9.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.10.0"}
 
 
 if __name__ == "__main__":
