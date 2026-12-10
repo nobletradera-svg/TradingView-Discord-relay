@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.3.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.6.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -28,7 +28,7 @@ MT5_ENDPOINT_URL = os.getenv("MT5_ENDPOINT_URL", "")
 DB_PATH = os.getenv("DB_PATH", "trades.db")
 
 # Embedカラー (Discord用 10進数)
-COLOR_SIGNAL_YELLOW = 0xFFD700  # 明るいイエロー (D: TVシグナル速報)
+COLOR_SIGNAL_LIGHT_BLUE = 0x38BDF8  # 明るい水色 (D: TradingView速報)
 
 # ------------------------------------------------------------------------------
 # 銘柄名 (シンボル) 自動変換マップ (TV側銘柄 -> MT5ブローカー銘柄)
@@ -372,16 +372,14 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
         price_with_dt = f"{format_price(payload.price, display_symbol)}（{dt_str}）"
         if is_entry:
             act_clean = "BUY" if "BUY" in action_upper else "SELL"
-            icon = "🟢" if act_clean == "BUY" else "🔴"
-            title_label = f"{icon}【TVシグナル：{act_clean}】"
+            title_label = f"【TradingView:{act_clean}】"
             items_d = [
                 ("銘柄", display_symbol),
                 ("価格", price_with_dt),
                 ("条件", mode_str),
             ]
         else:
-            icon = "🟠"
-            title_label = f"{icon}【TVシグナル：{action_upper}】"
+            title_label = f"【TradingView:{action_upper}】"
             items_d = [
                 ("銘柄", display_symbol),
                 ("価格", price_with_dt),
@@ -392,7 +390,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
             "embeds": [
                 {
                     "description": f"```text\n{title_label}\n{align_lines(items_d)}\n```",
-                    "color": COLOR_SIGNAL_YELLOW,
+                    "color": COLOR_SIGNAL_LIGHT_BLUE,
                 }
             ]
         }
@@ -424,7 +422,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.3.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.6.0"}
 
 
 if __name__ == "__main__":
