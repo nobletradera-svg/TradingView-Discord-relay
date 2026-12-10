@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.2.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.3.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -26,6 +26,9 @@ DISCORD_WEBHOOK_E = os.getenv("DISCORD_WEBHOOK_E_URL", "")  # 運営監視用 (�
 # 運営MT5への自動売買転送先
 MT5_ENDPOINT_URL = os.getenv("MT5_ENDPOINT_URL", "")
 DB_PATH = os.getenv("DB_PATH", "trades.db")
+
+# Embedカラー (Discord用 10進数)
+COLOR_SIGNAL_YELLOW = 0xFFD700  # 明るいイエロー (D: TVシグナル速報)
 
 # ------------------------------------------------------------------------------
 # 銘柄名 (シンボル) 自動変換マップ (TV側銘柄 -> MT5ブローカー銘柄)
@@ -69,7 +72,7 @@ def format_display_symbol(symbol: str) -> str:
     sym_u = (symbol or "").upper()
     if "XAU" in sym_u or "GOLD" in sym_u:
         return "GOLD"
-    return symbol
+    return (symbol or "").replace("#", "")
 
 
 def get_mac_fallback_url() -> str:
@@ -139,7 +142,7 @@ class Mt5NotifyPayload(BaseModel):
 
 
 def get_jst_now_str() -> str:
-    """リアルタイム受信時刻 (JST 日本標準時) を取得"""
+    """リアルタイム受信時刻 (JST 日本標準時) を取得（ハイフン区切り）"""
     now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9)))
     return now.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -366,31 +369,37 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     is_exit = action_upper in ["CLOSE_BUY", "CLOSE_SELL", "CLOSE_ALL"]
 
     if is_entry or is_exit:
+        price_with_dt = f"{format_price(payload.price, display_symbol)}（{dt_str}）"
         if is_entry:
             act_clean = "BUY" if "BUY" in action_upper else "SELL"
             icon = "🟢" if act_clean == "BUY" else "🔴"
             title_label = f"{icon}【TVシグナル：{act_clean}】"
             items_d = [
                 ("銘柄", display_symbol),
-                ("価格", format_price(payload.price, display_symbol)),
+                ("価格", price_with_dt),
                 ("条件", mode_str),
-                ("日時", dt_str),
             ]
         else:
             icon = "🟠"
             title_label = f"{icon}【TVシグナル：{action_upper}】"
             items_d = [
                 ("銘柄", display_symbol),
-                ("価格", format_price(payload.price, display_symbol)),
-                ("理由", payload.reason or "Band"),
-                ("日時", dt_str),
+                ("価格", price_with_dt),
+                ("決済理由", payload.reason or "Band"),
             ]
 
-        content_d = f"```text\n{title_label}\n{align_lines(items_d)}\n```"
+        discord_payload_d = {
+            "embeds": [
+                {
+                    "description": f"```text\n{title_label}\n{align_lines(items_d)}\n```",
+                    "color": COLOR_SIGNAL_YELLOW,
+                }
+            ]
+        }
 
         # チャンネルDはRenderから送信（失敗時はMac側へ代理送信依頼）
         background_tasks.add_task(
-            send_discord_with_fallback, DISCORD_WEBHOOK_D, {"content": content_d}, "D"
+            send_discord_with_fallback, DISCORD_WEBHOOK_D, discord_payload_d, "D"
         )
         background_tasks.add_task(forward_to_mt5, mt5_payload_dict)
 
@@ -415,7 +424,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.2.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.3.0"}
 
 
 if __name__ == "__main__":
