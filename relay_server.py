@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.6.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.8.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -391,6 +391,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
                 {
                     "description": f"```text\n{title_label}\n{align_lines(items_d)}\n```",
                     "color": COLOR_SIGNAL_LIGHT_BLUE,
+                    "footer": {"text": "配信元: TradingView"},
                 }
             ]
         }
@@ -422,7 +423,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.6.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.8.0"}
 
 
 if __name__ == "__main__":
