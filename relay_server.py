@@ -10,12 +10,13 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.10.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.11.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
 # ------------------------------------------------------------------------------
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "MY_SECRET_KEY_2026_ADMIN")
+DEFAULT_MAGIC = int(os.getenv("DEFAULT_MAGIC", "20260401"))
 
 # D: TradingView シグナル速報専用 (Renderから送信、失敗時はMacへフォールバック)
 DISCORD_WEBHOOK_D = os.getenv("DISCORD_WEBHOOK_D_URL", "")  # TV シグナル速報用
@@ -118,6 +119,8 @@ class AlertPayload(BaseModel):
     time: Optional[Union[int, float, str]] = Field(default=None)
     trigger_mode: Optional[str] = Field(default="confirmed")
     reason: Optional[str] = Field(default="Band")
+    magic: Optional[int] = Field(default=0)
+    code: Optional[Union[int, str]] = Field(default=None)
     alert_type: Optional[str] = Field(default=None)
     trade_id: Optional[str] = Field(default=None)
     volume: Optional[float] = Field(default=0.1)
@@ -273,12 +276,16 @@ def parse_raw_text_payload(body_text: str) -> Optional[dict]:
         )
         reason = reason_match.group(1).strip() if reason_match else "Signal"
 
+        magic_match = re.search(r'(?:magic|code)["\':\s=]+([0-9]+)', body_text, re.IGNORECASE)
+        magic = int(magic_match.group(1)) if magic_match else 0
+
         return {
             "secret": secret,
             "action": action,
             "symbol": symbol,
             "price": price,
             "reason": reason,
+            "magic": magic,
             "trigger_mode": "realtime" if "リアルタイム" in body_text else "confirmed",
         }
     except Exception as e:
@@ -286,9 +293,23 @@ def parse_raw_text_payload(body_text: str) -> Optional[dict]:
         return None
 
 
+def resolve_magic(payload: AlertPayload) -> int:
+    """AlertPayload から magic 番号を安全に解決（未指定時は 0）"""
+    if payload.magic and payload.magic > 0:
+        return int(payload.magic)
+    if payload.code is not None:
+        try:
+            c_int = int(str(payload.code).strip())
+            if c_int > 0:
+                return c_int
+        except ValueError:
+            pass
+    return 0
+
+
 # ==============================================================================
 # 1. TradingView Webhook 受信エンドポイント
-#    - 運営MT5への転送 (MT5_ENDPOINT_URL) ※TV受信時刻を付与
+#    - 運営MT5への転送 (MT5_ENDPOINT_URL) ※TV受信時刻・magicを付与
 #    - チャンネルD (DISCORD_WEBHOOK_D_URL) へシグナル速報送信（失敗時はMac代理送信）
 # ==============================================================================
 @app.post("/webhook")
@@ -377,9 +398,13 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
     dt_str = get_jst_now_str()
     mode_str = "確定足" if payload.trigger_mode == "confirmed" else "リアルタイム"
 
+    magic_val = resolve_magic(payload)
+    code_disp = str(magic_val if magic_val > 0 else DEFAULT_MAGIC)
+
     mt5_symbol = convert_symbol_for_mt5(payload.symbol)
     mt5_payload_dict = payload.model_dump()
     mt5_payload_dict["symbol"] = mt5_symbol
+    mt5_payload_dict["magic"] = magic_val
     mt5_payload_dict["tv_received_jst"] = dt_str
     mt5_payload_dict["tv_display_symbol"] = format_display_symbol(payload.symbol)
 
@@ -397,6 +422,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
                 ("銘柄", display_symbol),
                 ("価格", price_with_dt),
                 ("条件", mode_str),
+                ("Code", code_disp),
             ]
         else:
             title_label = f"📡【TradingView:{action_upper}】"
@@ -404,6 +430,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
                 ("銘柄", display_symbol),
                 ("価格", price_with_dt),
                 ("決済理由", payload.reason or "Band"),
+                ("Code", code_disp),
             ]
 
         discord_payload_d = {
@@ -427,6 +454,7 @@ async def handle_webhook(request: Request, background_tasks: BackgroundTasks):
             "message": "TV signal processed (D + MT5)",
             "action": action_upper,
             "mt5_symbol": mt5_symbol,
+            "magic": magic_val,
         }
 
     return {"status": "ignored", "message": f"Action '{payload.action}' not handled"}
@@ -443,7 +471,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.10.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.11.0"}
 
 
 if __name__ == "__main__":
