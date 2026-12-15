@@ -1,5 +1,6 @@
 import os
 import re
+import copy
 import json
 import asyncio
 import sqlite3
@@ -10,7 +11,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.13.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.15.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
@@ -78,6 +79,54 @@ def format_display_symbol(symbol: str) -> str:
     if "XAU" in sym_u or "GOLD" in sym_u:
         return "GOLD"
     return (symbol or "").replace("#", "")
+
+
+def format_signal_label(action: str, trigger_mode: str = "", reason: str = "") -> str:
+    """【シグナル】用の統一表記（例: 新規SELL：確定足 / 買い決済：Band）"""
+    act = (action or "").upper()
+    if act in ("BUY", "COUNTER_BUY"):
+        base = "新規BUY"
+        detail = "確定足" if trigger_mode == "confirmed" else ("リアルタイム" if trigger_mode else "")
+    elif act in ("SELL", "COUNTER_SELL"):
+        base = "新規SELL"
+        detail = "確定足" if trigger_mode == "confirmed" else ("リアルタイム" if trigger_mode else "")
+    elif act == "BUY_LIMIT":
+        base = "指値BUY"
+        detail = "確定足" if trigger_mode == "confirmed" else ("リアルタイム" if trigger_mode else "")
+    elif act == "SELL_LIMIT":
+        base = "指値SELL"
+        detail = "確定足" if trigger_mode == "confirmed" else ("リアルタイム" if trigger_mode else "")
+    elif act == "CLOSE_BUY":
+        base = "買い決済"
+        detail = (reason or "").strip()
+        if detail == "-":
+            detail = ""
+    elif act == "CLOSE_SELL":
+        base = "売り決済"
+        detail = (reason or "").strip()
+        if detail == "-":
+            detail = ""
+    elif act == "CLOSE_ALL":
+        base = "全決済"
+        detail = (reason or "").strip()
+        if detail == "-":
+            detail = ""
+    else:
+        base = act or "-"
+        detail = ""
+    return f"{base}：{detail}" if detail else base
+
+
+def with_route_footer(payload: dict, channel: str, route_tag: str) -> dict:
+    """チャンネルD速報のフッターに送信経路［GAS / Render / Bridge］を付与"""
+    pl = copy.deepcopy(payload)
+    if channel.upper() == "D" and isinstance(pl, dict):
+        for emb in (pl.get("embeds") or []):
+            if isinstance(emb, dict):
+                footer = emb.get("footer")
+                if isinstance(footer, dict) and str(footer.get("text", "")).startswith("配信元: TradingView"):
+                    footer["text"] = f"配信元: TradingView［{route_tag}］"
+    return pl
 
 
 def get_mac_fallback_url() -> str:
@@ -223,17 +272,19 @@ async def send_discord_with_fallback(url: str, payload: dict, channel: str):
         return
 
     if GAS_RELAY_URL:
-        gas_ok, gas_err = await send_via_gas(url, payload, channel)
+        gas_payload = with_route_footer(payload, channel, "GAS")
+        gas_ok, gas_err = await send_via_gas(url, gas_payload, channel)
         if gas_ok:
             return
         print(f"[WARN] {gas_err} (ch={channel}) -> Render直接送信へフォールバック")
 
+    render_payload = with_route_footer(payload, channel, "Render")
     max_retries = 2
     last_error = "不明なエラー"
     async with httpx.AsyncClient() as client:
         for attempt in range(1, max_retries + 1):
             try:
-                res = await client.post(url, json=payload, timeout=8.0)
+                res = await client.post(url, json=render_payload, timeout=8.0)
                 if res.status_code == 429:
                     retry_after_raw = res.headers.get("Retry-After", "3")
                     try:
@@ -269,15 +320,23 @@ async def notify_mt5_forward_failure(payload_dict: dict, err_detail: str):
     """Render -> PC(MT5ブリッジ) 転送失敗時にチャンネルEへ即時通知"""
     disp_sym = payload_dict.get("tv_display_symbol") or payload_dict.get("symbol") or "-"
     act_u = (payload_dict.get("action") or "-").upper()
+    t_mode = payload_dict.get("trigger_mode") or "confirmed"
+    rsn_v = payload_dict.get("reason") or "Band"
+    sig_label = format_signal_label(act_u, t_mode, rsn_v)
+
     price_v = float(payload_dict.get("price") or 0.0)
     price_str = format_price(price_v, disp_sym) if price_v > 0 else "-"
     ts_jst = payload_dict.get("tv_received_jst") or get_jst_now_str()
+    ts_hms = ts_jst.split(" ")[-1]
     magic_v = int(payload_dict.get("magic") or 0)
     code_disp = str(magic_v if magic_v > 0 else DEFAULT_MAGIC)
 
+    sym_line = f"{disp_sym} / {price_str}（TV受信：{ts_hms}）" if price_str != "-" else f"{disp_sym}（TV受信：{ts_hms}）"
+
     items_err = [
-        ("通知結果", "PC：❌ 　MT5注文：❌"),
-        ("対象信号", f"{disp_sym} / {act_u}（{price_str}）"),
+        ("通知結果", "PC：❌ 　EA：❌ 　MT5：❌"),
+        ("シグナル", sig_label),
+        ("銘柄", sym_line),
         ("発生時刻", ts_jst),
         ("確認先", "PCの稼働状態・ngrok・Bridge"),
         ("原因", err_detail),
@@ -558,7 +617,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.13.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.15.0"}
 
 
 if __name__ == "__main__":
