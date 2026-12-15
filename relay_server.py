@@ -279,14 +279,14 @@ async def notify_mt5_forward_failure(payload_dict: dict, err_detail: str):
         ("通知結果", "PC：❌ 　MT5注文：❌"),
         ("対象信号", f"{disp_sym} / {act_u}（{price_str}）"),
         ("発生時刻", ts_jst),
+        ("確認先", "PCの稼働状態・ngrok・Bridge"),
         ("原因", err_detail),
-        ("確認先", "PCスリープ・ngrok・ブリッジ起動状態"),
         ("Code", code_disp),
     ]
     err_payload = {
         "embeds": [
             {
-                "description": fmt_card_desc("🚨【MT5未送信】PCへの転送に失敗", items_err),
+                "description": fmt_card_desc("🚨【自動売買：失敗】PC側の未受信", items_err),
                 "color": COLOR_ERROR_SOFT_RED,
                 "footer": {"text": "運営監視"},
             }
@@ -305,22 +305,22 @@ async def forward_to_mt5(payload_dict: dict):
             res = await client.post(MT5_ENDPOINT_URL, json=payload_dict, timeout=5.0)
             if res.status_code >= 400:
                 if res.status_code == 502:
-                    err_detail = "HTTP 502（ngrokは稼働中だがPC側ブリッジが停止）"
+                    err_detail = "HTTP 502\n（ngrokは稼働中だがPC側ブリッジが停止）"
                 elif res.status_code == 404:
-                    err_detail = "HTTP 404（ngrokのURL切れ・転送先不一致）"
+                    err_detail = "HTTP 404\n（ngrokのURL切れ・転送先不一致）"
                 else:
-                    err_detail = f"HTTP {res.status_code}（PC側応答エラー）"
+                    err_detail = f"HTTP {res.status_code}\n（PC側応答エラー）"
                 print(f"[ERROR] MT5転送失敗: {err_detail}")
             else:
                 print(f"[MT5] 転送成功 応答コード: {res.status_code}")
         except httpx.TimeoutException:
-            err_detail = "応答なし（タイムアウト：PCスリープや回線不調）"
+            err_detail = "応答なし\n（タイムアウト：PCスリープや回線不調）"
             print(f"[ERROR] MT5転送失敗: {err_detail}")
         except httpx.ConnectError:
-            err_detail = "接続不可（ngrok停止やURL不一致）"
+            err_detail = "接続不可\n（ngrok停止やURL不一致）"
             print(f"[ERROR] MT5転送失敗: {err_detail}")
         except Exception as e:
-            err_detail = f"{type(e).__name__}: {str(e)[:80]}"
+            err_detail = f"{type(e).__name__}\n（{str(e)[:80]}）"
             print(f"[ERROR] MT5転送失敗: {err_detail}")
 
     if err_detail:
