@@ -10,13 +10,16 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 import httpx
 
-app = FastAPI(title="TradingView & MT5 Relay Server", version="5.12.0")
+app = FastAPI(title="TradingView & MT5 Relay Server", version="5.13.0")
 
 # ------------------------------------------------------------------------------
 # 環境変数設定
 # ------------------------------------------------------------------------------
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "MY_SECRET_KEY_2026_ADMIN")
 DEFAULT_MAGIC = int(os.getenv("DEFAULT_MAGIC", "20260401"))
+
+# GAS (Google Apps Script) Discord中継URL (設定時はRenderの429制限を回避して最優先で中継)
+GAS_RELAY_URL = os.getenv("GAS_RELAY_URL", "").strip()
 
 # D: TradingView シグナル速報専用 (Renderから送信、失敗時はMacへフォールバック)
 DISCORD_WEBHOOK_D = os.getenv("DISCORD_WEBHOOK_D_URL", "")  # TV シグナル速報用
@@ -185,11 +188,45 @@ async def request_mac_fallback(channel: str, payload: dict, fail_reason: str):
             print(f"[ERROR] Mac代理送信依頼失敗 (ch={channel}): {e}")
 
 
+async def send_via_gas(url: str, payload: dict, channel: str) -> tuple[bool, str]:
+    """GAS (Google Apps Script) 経由でDiscordへ送信（Render共有IPの429制限を回避）"""
+    if not GAS_RELAY_URL:
+        return False, "GAS_RELAY_URL未設定"
+    body = {
+        "secret": WEBHOOK_SECRET,
+        "webhook_url": url,
+        "channel": channel,
+        "payload": payload,
+    }
+    # GASウェブアプリはPOST時に302リダイレクトを返すことがあるため follow_redirects=True が必須
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        try:
+            res = await client.post(GAS_RELAY_URL, json=body, timeout=10.0)
+            if res.status_code != 200:
+                return False, f"GAS HTTP {res.status_code}"
+            try:
+                data = res.json()
+            except Exception:
+                return False, "GAS応答JSON解析失敗"
+            if data.get("status") == "ok":
+                print(f"[GAS] チャンネル{channel} 中継送信成功 (Discord code={data.get('code')})")
+                return True, ""
+            return False, f"GAS中継エラー: {data.get('message') or data.get('code') or 'unknown'}"
+        except Exception as e:
+            return False, f"GAS通信例外: {type(e).__name__}"
+
+
 async def send_discord_with_fallback(url: str, payload: dict, channel: str):
-    """Discordへ送信（429長時間制限または失敗時はMacローカルブリッジへ代理送信を依頼）"""
+    """Discordへ送信（GAS設定時はGAS最優先 -> 失敗時はRender直接 -> 最終手段としてMac代理送信）"""
     if not url:
         await request_mac_fallback(channel, payload, "Render側Webhook URL未設定")
         return
+
+    if GAS_RELAY_URL:
+        gas_ok, gas_err = await send_via_gas(url, payload, channel)
+        if gas_ok:
+            return
+        print(f"[WARN] {gas_err} (ch={channel}) -> Render直接送信へフォールバック")
 
     max_retries = 2
     last_error = "不明なエラー"
@@ -239,7 +276,7 @@ async def notify_mt5_forward_failure(payload_dict: dict, err_detail: str):
     code_disp = str(magic_v if magic_v > 0 else DEFAULT_MAGIC)
 
     items_err = [
-        ("結果", "PCに届いていないためMT5は未注文"),
+        ("通知結果", "PC：❌ 　MT5注文：❌"),
         ("対象信号", f"{disp_sym} / {act_u}（{price_str}）"),
         ("発生時刻", ts_jst),
         ("原因", err_detail),
@@ -521,7 +558,7 @@ async def handle_mt5_notify(payload: Mt5NotifyPayload):
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.11.0"}
+    return {"status": "ok", "service": "TradingView & MT5 Relay Server v5.13.0"}
 
 
 if __name__ == "__main__":
